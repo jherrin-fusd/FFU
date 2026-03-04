@@ -1,4 +1,38 @@
-﻿function Get-USBDrive() {
+﻿function CheckSerial(){
+    WriteLog "Checking Serial";
+    $serial = (gwmi win32_BIOS).serialnumber
+    if([string]::IsNullOrEmpty($serial) -or $serial -eq "Invalid"){
+        WriteLog "Serial is missing, can not continue!!  "
+        1..5 | % { 
+        Write-Host "Serial is missing, can not continue!!  " -ForegroundColor Red;
+        Write-Host "Verify Serial is missing, if it is missing let A99 know" -ForegroundColor Red;
+        Start-sleep 60
+        }
+    stop-computer
+    }
+    write-host "Serial checked: $serial"
+}
+
+function CheckExpiration() {
+    param(
+
+    )
+    $expirationDateString = "12/31/26"
+    $format = "MM/dd/yy"
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $expirationDate = [datetime]::ParseExact($expirationDateString, $format, $culture)
+    WriteLog "Checking expiration date"
+    WriteLog "Expiration date set to $expirationDate, and current date is $(get-date)"
+    Write-Host "Expiration date set to $expirationDate, and current date is $(get-date)"
+    if($(get-date) -gt $expirationDate) {
+        WriteLog "Image Drive is Expired, if Current date looks wrong please check bios"
+        Write-host "Image Drive is Expired, if Current date looks wrong please check bios" -ForegroundColor Red;
+        start-sleep -Seconds 30
+        exit 999
+    }
+}
+
+function Get-USBDrive() {
     $USBDriveLetter = (Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.FileSystemType -eq 'NTFS' }).DriveLetter
     if ($null -eq $USBDriveLetter) {
         #Must be using a fixed USB drive - difficult to grab drive letter from win32_diskdrive. Assume user followed instructions and used Deploy as the friendly name for partition
@@ -31,6 +65,7 @@ function Get-HardDrive() {
     else {
         WriteLog 'Not running in a VM. Getting physical disk drive'
         $diskDriveCandidates = @(Get-CimInstance -Class 'Win32_DiskDrive' | Where-Object { $_.MediaType -eq 'Fixed hard disk media' -and $_.Model -ne 'Microsoft Virtual Disk' })
+
     }
 
     # Return the array of candidates for selection in main script
@@ -853,6 +888,12 @@ $banner = @"
 Write-Host $banner -ForegroundColor Cyan
 Write-Host "Version $version" -ForegroundColor Cyan
 
+#check serial to make sure it is not broken
+CheckSerial
+
+#check expiration date to see if new image is needed
+CheckExpiration
+
 #Find PhysicalDrive
 Write-SectionHeader -Title 'Target Disk Selection'
 $diskDriveCandidates = @(Get-HardDrive)
@@ -869,8 +910,10 @@ if ($diskCount -eq 1) {
     $selectedDisk = $diskDriveCandidates[0]
     WriteLog "Single fixed disk detected: DiskNumber=$($selectedDisk.Index), Model=$($selectedDisk.Model)"
     Write-Host "Single fixed disk detected: $($selectedDisk.Model)"
-}
-else {
+# }elseif($model.contains("H610") -or $model.contains("H510") -or $model.contains("H410") -or $model.contains("H310")){
+#     write-host found multiple drives on an MSI
+#     $selectedDisk = $diskDriveCandidates[1]
+}else {
     WriteLog "Found $diskCount fixed disks. Prompting for selection."
     Write-Host "Found $diskCount fixed disks"
     
@@ -891,21 +934,75 @@ else {
     }
     $displayList | Format-Table -AutoSize -Property Disk, 'Size (GB)', Sector, 'Bus Type', Model
 
-    do {
-        try {
-            $var = $true
-            [int]$diskSelection = Read-Host 'Enter the disk number to apply the FFU to'
+    $timeoutSeconds = 10
+    write-host "Enter the disk number to apply the FFU to, after $timeoutSeconds the default(Disk 1) will be selected"
+    $end = (Get-Date).AddSeconds($TimeoutSeconds)
+    $prefixSelected = $null
+    $DefaultIndex = 0
+    # Map keys D1..D9 and NumPad1..NumPad9 to 1..9
+    $digitMap = @{
+        'D1'='1'; 'D2'='2'; 'D3'='3'; 'D4'='4'; 'D5'='5'; 'D6'='6'; 'D7'='7'; 'D8'='8'; 'D9'='9';
+        'NumPad1'='1'; 'NumPad2'='2'; 'NumPad3'='3'; 'NumPad4'='4'; 'NumPad5'='5'; 'NumPad6'='6'; 'NumPad7'='7'; 'NumPad8'='8'; 'NumPad9'='9'
+    }
+    while ((Get-Date) -lt $end) {
+        if ([Console]::KeyAvailable) {
+            $keyInfo = [Console]::ReadKey($true)
+
+            # ENTER -> accept default immediately
+            if ($keyInfo.Key -eq 'Enter') {
+                $prefixSelected = $DefaultIndex
+                break
+            }
+
+            # If a supported digit key was pressed
+            if ($digitMap.ContainsKey($keyInfo.Key.ToString())) {
+                $digit = [int]$digitMap[$keyInfo.Key.ToString()]
+                if ($digit -ge 0 -and $digit -le $diskCount) {
+                    $prefixSelected = $digit
+                    break
+                } else {
+                    # Ignore digits outside range
+                    continue
+                }
+            }
+
+            # Ignore any other keys
         }
-        catch {
-            Write-Host 'Input was not in correct format. Please enter a valid disk number'
-            $var = $false
-        }
-        # Validate selected disk is in the list of available disks
-        if ($var -and $validDiskIndexes -notcontains $diskSelection) {
-            Write-Host "Invalid disk number. Please select from the available disks."
-            $var = $false
-        }
-    } until ($var)
+        Start-Sleep -Milliseconds 75
+    }
+
+    if ($null -eq $prefixSelected -and ($model.contains("H610") -or $model.contains("H510") -or $model.contains("H410") -or $model.contains("H310"))) {
+        $diskSelection = $DefaultIndex + 1
+        write-host "found multiple drives on an MSI after no selection was made, using $DefaultIndex plus 1"
+        WriteLog "found multiple drives on an MSI after no selection was made, using $DefaultIndex plus 1"
+    } elseif ($null -eq $prefixSelected){
+        # Timeout -> default
+        $diskSelection = $DefaultIndex
+        Write-Host ""
+        WriteLog "$DefaultIndex was selected to use by default"
+        Write-Host "No response in $TimeoutSeconds seconds. Using default: [$DefaultIndex]"
+    } else {
+        Write-Host ""
+        $diskSelection = $PrefixSelected
+        WriteLog "$PrefixSelected was selected"
+        Write-Host "You chose: [$PrefixSelected]"
+    }
+
+    # do {
+    #     try {
+    #         $var = $true
+    #         [int]$diskSelection = Read-Host 'Enter the disk number to apply the FFU to'
+    #     }
+    #     catch {
+    #         Write-Host 'Input was not in correct format. Please enter a valid disk number'
+    #         $var = $false
+    #     }
+    #     # Validate selected disk is in the list of available disks
+    #     if ($var -and $validDiskIndexes -notcontains $diskSelection) {
+    #         Write-Host "Invalid disk number. Please select from the available disks."
+    #         $var = $false
+    #     }
+    # } until ($var)
 
     $selectedDisk = $diskDriveCandidates | Where-Object { $_.Index -eq $diskSelection }
     WriteLog "Disk selection: DiskNumber=$($selectedDisk.Index), Model=$($selectedDisk.Model), SizeGB=$([math]::Round(($selectedDisk.Size / 1GB), 2)), BusType=$($selectedDisk.InterfaceType)"
@@ -1038,20 +1135,56 @@ If ($Unattend -or $UnattendPrefix -or $UnattendComputerName) {
                 $array += New-Object PSObject -Property $Properties
             }
             $array | Format-Table -AutoSize -Property Number, DeviceNamePrefix
-            do {
-                try {
-                    $var = $true
-                    [int]$PrefixSelected = Read-Host 'Enter the prefix number to use for the device name'
-                    $PrefixSelected = $PrefixSelected - 1
+            
+            $timeoutSeconds = 10
+            write-host "Enter the prefix number to use for the device Name, after $timeoutSeconds the default(use Auotpilot Value) will be selected"
+            $end = (Get-Date).AddSeconds($TimeoutSeconds)
+            $prefixSelected = $null
+            $DefaultIndex = 0
+            # Map keys D1..D9 and NumPad1..NumPad9 to 1..9
+            $digitMap = @{
+                'D1'='1'; 'D2'='2'; 'D3'='3'; 'D4'='4'; 'D5'='5'; 'D6'='6'; 'D7'='7'; 'D8'='8'; 'D9'='9';
+                'NumPad1'='1'; 'NumPad2'='2'; 'NumPad3'='3'; 'NumPad4'='4'; 'NumPad5'='5'; 'NumPad6'='6'; 'NumPad7'='7'; 'NumPad8'='8'; 'NumPad9'='9'
+            }
+            while ((Get-Date) -lt $end) {
+                if ([Console]::KeyAvailable) {
+                    $keyInfo = [Console]::ReadKey($true)
+
+                    # ENTER -> accept default immediately
+                    if ($keyInfo.Key -eq 'Enter') {
+                        $prefixSelected = $DefaultIndex
+                        break
+                    }
+
+                    # If a supported digit key was pressed
+                    if ($digitMap.ContainsKey($keyInfo.Key.ToString())) {
+                        $digit = [int]$digitMap[$keyInfo.Key.ToString()]
+                        if ($digit -ge 1 -and $digit -le $UnattendPrefixCount) {
+                            $prefixSelected = $digit - 1  # convert to 0-based
+                            break
+                        } else {
+                            # Ignore digits outside range
+                            continue
+                        }
+                    }
+
+                    # Ignore any other keys
                 }
-                catch {
-                    Write-Host 'Input was not in correct format. Please enter a valid prefix number'
-                    $var = $false
-                }
-            } until (($PrefixSelected -le $UnattendPrefixCount - 1) -and $var) 
-            $PrefixToUse = $array[$PrefixSelected].DeviceNamePrefix
-            WriteLog "$PrefixToUse was selected"
-            Write-Host "`n$PrefixToUse was selected as device name prefix"
+                Start-Sleep -Milliseconds 75
+            }
+            
+            if ($null -eq $prefixSelected) {
+                # Timeout -> default
+                $PrefixSelected = $DefaultIndex
+                Write-Host ""
+                WriteLog "$PrefixToUse was selected to use by default"
+                Write-Host "No response in $TimeoutSeconds seconds. Using default: [$($DefaultIndex+1)] $($UnattendPrefixes[$PrefixSelected])"
+            } else {
+                Write-Host ""
+                $PrefixToUse = $($UnattendPrefixes[$PrefixSelected])
+                WriteLog "$PrefixToUse was selected"
+                Write-Host "You chose: [$($PrefixSelected+1)] $($UnattendPrefixes[$PrefixSelected])"
+            }
         }
         elseif ($UnattendPrefixCount -eq 1) {
             WriteLog "Found $UnattendPrefixCount Prefix"
